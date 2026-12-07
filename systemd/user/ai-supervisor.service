@@ -1,0 +1,8 @@
+[Unit]
+Description=desktop-tuner: AI supervisor live check (calls the AI only when triggered)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ai-supervisor --check
+TimeoutStartSec=900
+CPUWeight=20

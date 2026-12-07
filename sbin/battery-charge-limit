@@ -1,0 +1,13 @@
+#!/bin/sh
+# battery-charge-limit (root): stop charging at CHARGE_END %, resume below CHARGE_START %.
+# A laptop that lives on a dock otherwise charges to 100% and sits there: extra heat under the
+# CPU and faster battery wear. Works on any battery exposing charge_control_*_threshold
+# (ThinkPads, many ASUS/Dell/Framework models on recent kernels).
+CONF=/etc/desktop-tuner/tuner.conf
+[ -r "$CONF" ] && . "$CONF"
+for b in /sys/class/power_supply/BAT*; do
+  [ -w "$b/charge_control_end_threshold" ] || continue
+  [ -w "$b/charge_control_start_threshold" ] && echo "${CHARGE_START:-75}" > "$b/charge_control_start_threshold"
+  echo "${CHARGE_END:-80}" > "$b/charge_control_end_threshold"
+  logger -t battery-charge-limit "$(basename "$b"): ${CHARGE_START:-75}-${CHARGE_END:-80}%"
+done

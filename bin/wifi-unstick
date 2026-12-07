@@ -1,0 +1,113 @@
+#!/bin/bash
+# wifi-unstick: if Wi-Fi has joined an access point but gets no address (DHCP) for
+# STUCK_SECS, switch to the strongest *other* access point of any saved network,
+# instead of letting NetworkManager wait 45 s per retry on the same dead one.
+# Only access points that physically belong to the same installation are tried (same network
+# name, or a sister network broadcast by the same radios), never an unrelated saved network.
+# Logs under the tag wifi-unstick (journalctl -t wifi-unstick).
+#   wifi-unstick          watcher (run as a user service)
+#   wifi-unstick --test   show which access points it would try, without switching
+#   wifi-unstick --now    switch right away (for a desktop button), then notify the result
+. "$(dirname "$(readlink -f "$0")")/tuner-lib.sh"
+IF=${WIFI_IF:-$(nmcli -t -f DEVICE,TYPE dev 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}')}
+[ -n "$IF" ] || { echo "no Wi-Fi device found"; exit 0; }
+STUCK_SECS=${WIFI_STUCK_SECS:-20}
+POLL=2
+BAN_SECS=600          # avoid an access point for 10 min after it failed us
+declare -A banned     # bssid -> epoch when the ban ends
+stuck=0
+
+log() { logger -t wifi-unstick "$1"; }
+
+state() { nmcli -g GENERAL.STATE dev show "$IF" 2>/dev/null | cut -d' ' -f1; }
+cur_bssid() { nmcli -t -e no -f IN-USE,BSSID dev wifi list ifname "$IF" --rescan no 2>/dev/null | awk '/^\*/{print substr($0, length($0)-16)}'; }
+cur_ssid() { nmcli -t -e no -f IN-USE,SSID dev wifi list ifname "$IF" --rescan no 2>/dev/null | awk '/^\*/{print substr($0, 3); exit}'; }
+
+# saved Wi-Fi profiles as "ssid<TAB>profile name"
+profiles() {
+  nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-11-wireless"{print $1}' | while read -r n; do
+    s=$(nmcli -g 802-11-wireless.ssid con show "$n" 2>/dev/null)
+    [ -n "$s" ] && printf '%s\t%s\n' "$s" "$n"
+  done
+}
+
+unstick() {
+  local bad="$1" curssid="$2" now; now=$(date +%s)
+  [ -n "$bad" ] && banned[$bad]=$((now + BAN_SECS))
+  local -A prof site
+  while IFS=$'\t' read -r s n; do prof[$s]="$n"; done < <(profiles)
+  # scan once: SIGNAL:SSID:BSSID, strongest first; BSSID is the last 17 chars
+  local scan; scan=$(nmcli -t -e no -f SIGNAL,SSID,BSSID dev wifi list ifname "$IF" --rescan yes 2>/dev/null | sort -t: -k1,1nr)
+  # The installation's physical access points: those broadcasting the current network.
+  # Each one also carries the sister networks (same last three bytes of the BSSID).
+  local line sig ssid bssid
+  while read -r line; do
+    ssid=${line#*:}; ssid=${ssid%:*:*:*:*:*:*}
+    [ "$ssid" = "$curssid" ] && site[${line: -8}]=1
+  done <<< "$scan"
+  # candidates: first another access point of the same network, then a sister
+  # network on the same access points; never an unrelated saved network
+  local cands
+  cands=$( { while read -r line; do
+      sig=${line%%:*}; bssid=${line: -17}; ssid=${line#*:}; ssid=${ssid%:*:*:*:*:*:*}
+      [ -n "$ssid" ] && [ -n "${prof[$ssid]}" ] && [ -n "${site[${bssid: -8}]}" ] || continue
+      [ "$ssid" = "$curssid" ] && echo "0:$line" || echo "1:$line"
+    done <<< "$scan"; } | sort -t: -k1,1n -k2,2nr | cut -d: -f2-)
+  while read -r line; do
+    [ -n "$line" ] || continue
+    sig=${line%%:*}; bssid=${line: -17}; ssid=${line#*:}; ssid=${ssid%:*:*:*:*:*:*}
+    [ "${banned[$bssid]:-0}" -gt "$now" ] && continue
+    [ -n "$DRYRUN" ] && { echo "would try: '$ssid' via $bssid (signal $sig)"; continue; }
+    log "no address from $bad after ${STUCK_SECS}s; switching to '$ssid' via $bssid (signal $sig)"
+    if timeout 40 nmcli con up "${prof[$ssid]}" ifname "$IF" ap "$bssid" >/dev/null 2>&1; then
+      log "connected via $bssid"; return 0
+    fi
+    log "$bssid did not work either"
+    banned[$bssid]=$((now + BAN_SECS))
+  done <<< "$cands"
+  log "no other access point worked; leaving it to NetworkManager"
+  return 1
+}
+
+# wifi-unstick --test: show which access points it would try, without switching
+if [ "$1" = --test ]; then
+  DRYRUN=1; b=$(cur_bssid); s=$(cur_ssid); echo "now on '$s' via $b"
+  logger() { :; }; unstick "$b" "$s"; exit 0
+fi
+
+# --now: switch to another access point of the same network right
+# away (or just reconnect, if not on one), then show what happened.
+if [ "$1" = --now ]; then
+  export DISPLAY="${DISPLAY:-:0}"
+  notify-send -i network-wireless "Fix Wi-Fi" "Switching Wi-Fi access point..."
+  nmcli radio wifi on
+  b=$(cur_bssid); s=$(cur_ssid)
+  if [ -z "$b" ] || ! STUCK_SECS=0 unstick "$b" "$s"; then
+    log "manual: reconnecting and letting NetworkManager pick"
+    nmcli dev wifi rescan ifname "$IF" >/dev/null 2>&1; sleep 3
+    timeout 60 nmcli dev connect "$IF" >/dev/null 2>&1
+  fi
+  ip=$(nmcli -g IP4.ADDRESS dev show "$IF" | head -1)
+  if [ -n "$ip" ]; then
+    msg="Connected to '$(cur_ssid)' via access point $(cur_bssid), address ${ip%/*}."
+    ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && msg="$msg Internet works." || msg="$msg But the internet is not reachable through it."
+    notify-send -i network-wireless "Fix Wi-Fi" "$msg"
+  else
+    notify-send -u critical -i network-wireless-offline "Fix Wi-Fi" "Still no Wi-Fi address. Try again in a minute, or toggle Wi-Fi off and on."
+  fi
+  exit 0
+fi
+
+while sleep "$POLL"; do
+  st=$(state)
+  # 100 = connected; associated but still waiting for an address shows as 40-90
+  if [ -n "$st" ] && [ "$st" -ge 40 ] && [ "$st" -lt 100 ] && [ -n "$(cur_bssid)" ]; then
+    stuck=$((stuck + POLL))
+    if [ "$stuck" -ge "$STUCK_SECS" ]; then
+      unstick "$(cur_bssid)" "$(cur_ssid)"
+      stuck=0; sleep 10
+    fi
+  else
+    stuck=0
+  fi
+done

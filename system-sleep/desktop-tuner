@@ -1,0 +1,6 @@
+#!/bin/sh
+# Re-apply settings that some firmware forgets across suspend.
+[ "$1" = post ] || exit 0
+systemctl restart --no-block battery-charge-limit.service 2>/dev/null
+systemctl restart --no-block power-profile-on-ac.service 2>/dev/null
+exit 0

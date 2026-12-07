@@ -1,0 +1,10 @@
+[Unit]
+Description=desktop-tuner: switch Wi-Fi access point when one gives no address
+
+[Service]
+ExecStart=%h/.local/bin/wifi-unstick
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

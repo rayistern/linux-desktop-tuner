@@ -1,0 +1,14 @@
+#!/bin/sh
+# power-profile-on-ac (root): set the power-profiles-daemon profile from the charger state.
+# Run 10 s after the last charger change (see the udev rule), so a flickering dock connection
+# does not flip the profile back and forth. Also runs at boot, because reloading the
+# thinkpad_acpi driver (or a reboot) can silently reset the platform profile to "balanced".
+CONF=/etc/desktop-tuner/tuner.conf
+[ -r "$CONF" ] && . "$CONF"
+sleep "${1:-10}"
+online=1
+for d in /sys/class/power_supply/*; do
+  [ "$(cat "$d/type" 2>/dev/null)" = Mains ] && online=$(cat "$d/online") && break
+done
+if [ "$online" = 1 ]; then p=${PROFILE_ON_AC:-performance}; else p=${PROFILE_ON_BATTERY:-balanced}; fi
+[ "$(powerprofilesctl get)" = "$p" ] || { powerprofilesctl set "$p" && logger -t power-profile-on-ac "set $p"; }

@@ -1,0 +1,42 @@
+# linux-desktop-tuner configuration.
+# Copy to ~/.config/desktop-tuner/tuner.conf (install.sh does this) and edit.
+# Plain KEY=value lines; read by both the bash and the Python tools. No spaces around '='.
+
+# ---- Claude CLI (used by health-check and ai-supervisor) ----
+# Path to the Claude Code CLI; empty = find `claude` on PATH.
+CLAUDE_BIN=
+# Model for the once-a-day reviews (health-check, ai-supervisor --daily).
+DAILY_MODEL=fable
+# Model for the near-real-time supervisor checks (ai-supervisor --check).
+LIVE_MODEL=opus
+# Optional space-separated fallback models for health-check when DAILY_MODEL is at its
+# usage limit. Empty = no fallback: skip until the limit resets.
+HEALTH_FALLBACK_MODELS=
+
+# ---- ai-supervisor live checks ----
+# Minimum minutes between live AI calls, and minutes between routine live reviews.
+LIVE_MIN_GAP_MIN=20
+LIVE_ROUTINE_GAP_MIN=120
+# Triggers: CPU pressure (some avg300, %), and a single unruled background app (% of a core).
+LIVE_TRIGGER_CPU_PRESSURE=15
+LIVE_TRIGGER_APP_PCT=30
+# Hour (0-23) for the daily review is set in systemd/user/ai-supervisor-daily.timer.
+
+# ---- fan-boost (ThinkPad, thinkpad_acpi with fan_control=1) ----
+# Full fan speed at or above FAN_HI_C, hand back to firmware auto at or below FAN_LO_C.
+FAN_HI_C=60
+FAN_LO_C=52
+
+# ---- battery charge limit (laptops whose battery exposes charge_control_*_threshold) ----
+CHARGE_START=75
+CHARGE_END=80
+
+# ---- power profile on AC / battery (power-profiles-daemon) ----
+PROFILE_ON_AC=performance
+PROFILE_ON_BATTERY=balanced
+
+# ---- wifi-unstick ----
+# Wi-Fi interface; empty = auto-detect the first Wi-Fi device NetworkManager knows.
+WIFI_IF=
+# Seconds associated-without-an-address before switching access point.
+WIFI_STUCK_SECS=20

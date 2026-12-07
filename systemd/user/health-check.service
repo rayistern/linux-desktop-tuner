@@ -1,0 +1,9 @@
+[Unit]
+Description=desktop-tuner: daily health check judged by Claude
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/health-check
+TimeoutStartSec=900
+CPUWeight=20

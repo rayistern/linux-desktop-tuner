@@ -1,0 +1,24 @@
+# traffic-director rules: <name substring> <CPU weight>
+# Matched (case-insensitive) against the program path, its name, and its systemd unit name.
+# systemd's default weight is 100. Lower = yields more readily when the CPU is busy; it never
+# stops a program running, and an idle machine still lets it use the whole CPU.
+# ai-supervisor may add, change or remove lines here (always commented "# ai-supervisor ...").
+
+# chat / sync apps that run all day in the background
+slack           30
+zapzap          20
+signal-desktop  30
+discord         30
+1password       30
+dropbox         20
+nextcloud       20
+evolution-      20
+tracker-miner   20
+# update checkers and package helpers
+flatpak-update  10
+mintupdate      10
+update-notifier 10
+packagekit      10
+# this project's own scheduled jobs
+health-check    20
+ai-supervisor   20

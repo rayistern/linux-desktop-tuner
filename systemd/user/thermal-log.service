@@ -1,0 +1,11 @@
+[Unit]
+Description=desktop-tuner: log CPU temperature, clamping and fan once a minute
+
+[Service]
+ExecStart=%h/.local/bin/thermal-log
+Nice=10
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

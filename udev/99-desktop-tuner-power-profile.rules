@@ -1,0 +1,3 @@
+# Re-evaluate the power profile whenever the charger state changes. The service sleeps 10 s
+# first and a new event restarts it, so a flickering dock connection only applies the last state.
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="/usr/bin/systemctl restart --no-block power-profile-on-ac.service"

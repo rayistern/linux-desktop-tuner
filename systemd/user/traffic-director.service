@@ -1,0 +1,11 @@
+[Unit]
+Description=desktop-tuner: lower CPU priority for background apps (rules-based)
+
+[Service]
+ExecStart=%h/.local/bin/traffic-director
+Restart=always
+RestartSec=5
+CPUWeight=200
+
+[Install]
+WantedBy=default.target

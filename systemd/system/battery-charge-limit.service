@@ -1,0 +1,10 @@
+[Unit]
+Description=desktop-tuner: cap battery charging (less heat and wear while docked)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/battery-charge-limit
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

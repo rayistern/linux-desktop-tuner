@@ -1,0 +1,12 @@
+[Unit]
+Description=desktop-tuner: run the ThinkPad fan harder than firmware auto
+ConditionPathExists=/proc/acpi/ibm/fan
+
+[Service]
+ExecStart=/usr/local/sbin/fan-boost
+ExecStopPost=/bin/sh -c 'echo "level auto" > /proc/acpi/ibm/fan'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=desktop-tuner: power profile from charger state (10 s debounce)
+After=power-profiles-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/power-profile-on-ac
+
+[Install]
+WantedBy=multi-user.target

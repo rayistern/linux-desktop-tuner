@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""ai-supervisor: Claude reviews how the computer's CPU, heat and memory are being used and tunes
+traffic-director's rules (~/.config/desktop-tuner/traffic-director.rules).
+
+Modes:
+  ai-supervisor --check   timer mode (every 5 min): a cheap local check with no AI; LIVE_MODEL is
+                          called only when something is happening (sustained CPU pressure, CPU
+                          clamping, or an unruled background app using a lot of CPU), at most
+                          every LIVE_MIN_GAP_MIN minutes, plus a routine look every
+                          LIVE_ROUTINE_GAP_MIN minutes.
+  ai-supervisor --daily   once a day with DAILY_MODEL over the whole day.
+  ai-supervisor           run by hand now (LIVE_MODEL); add --dry-run to see the proposal only.
+  ai-supervisor --undo    restore the rules file from before the last change.
+No model fallback: a model at its usage limit pauses that mode until the next day.
+
+Guardrails (enforced here, never trusted to the model):
+  * it can only add, change or remove rules in the rules file;
+  * weights must be 10-100, so it can only make apps yield, never boost anything;
+  * protected interactive apps (browsers, terminals, desktop, editors, video calls, Claude) are
+    refused;
+  * at most 3 changes per run; every change is commented, logged and announced;
+  * advice notifications at most every 6 h (the model rewords them each run).
+Needs the Claude Code CLI (`claude`), signed in.
+"""
+import json, os, re, subprocess, sys, time, datetime, shutil
+
+HOME = os.path.expanduser("~")
+
+
+def load_conf(path=os.environ.get("TUNER_CONF", f"{HOME}/.config/desktop-tuner/tuner.conf")):
+    conf = {}
+    try:
+        for line in open(path):
+            m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)", line)
+            if m:
+                conf[m.group(1)] = m.group(2).split(" #")[0].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return conf
+
+
+CONF = load_conf()
+RULES = os.path.expanduser(os.environ.get("TRAFFIC_RULES", "~/.config/desktop-tuner/traffic-director.rules"))
+STATE = os.environ.get("TUNER_STATE", f"{HOME}/.local/state/desktop-tuner")
+LOG = f"{STATE}/ai-supervisor.log"
+LATEST = f"{STATE}/ai-supervisor-latest.txt"
+THERMAL = f"{STATE}/thermal.csv"
+CLAUDE = CONF.get("CLAUDE_BIN") or shutil.which("claude") or f"{HOME}/.local/bin/claude"
+DAILY_MODEL = CONF.get("DAILY_MODEL") or "opus"
+REALTIME_MODEL = CONF.get("LIVE_MODEL") or "opus"
+MODEL = REALTIME_MODEL
+SKIP_FILE = f"{STATE}/ai-supervisor.skip-until"
+LAST_RUN = f"{STATE}/ai-supervisor.last-run"
+LAST_ADVICE = f"{STATE}/ai-supervisor.last-advice"
+MIN_GAP = int(CONF.get("LIVE_MIN_GAP_MIN") or 20) * 60
+ROUTINE_GAP = int(CONF.get("LIVE_ROUTINE_GAP_MIN") or 120) * 60
+TRIG_PRESSURE = float(CONF.get("LIVE_TRIGGER_CPU_PRESSURE") or 15)
+TRIG_APP = int(CONF.get("LIVE_TRIGGER_APP_PCT") or 30)
+PROTECTED = ["brave", "firefox", "chrom", "vivaldi", "opera", "edge", "librewolf", "zen",
+             "terminal", "konsole", "alacritty", "kitty", "wezterm", "tabby", "foot", "tilix", "vte",
+             "xorg", "xwayland", "wayland", "gnome-shell", "kwin", "plasmashell", "cinnamon",
+             "muffin", "mutter", "xfwm", "xfce4-panel", "nautilus", "nemo", "dolphin", "thunar",
+             "code", "cursor", "zed", "idea", "pycharm", "emacs", "vim", "claude",
+             "pipewire", "wireplumber", "pulse", "dbus", "portal", "systemd",
+             "zoom", "meet", "teams", "webex", "skype", "obs",
+             "traffic-director", "thermal-log", "fan-boost", "wifi-unstick"]
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{2,39}$")
+
+
+def sh(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def snapshot(hours=24):
+    since = (datetime.datetime.now() - datetime.timedelta(hours=hours)).strftime("%F %T")
+    parts = []
+    parts.append("## machine\n" + sh("nproc | sed 's/^/cpu threads: /'; grep -m1 'model name' /proc/cpuinfo; "
+                                     "free -g | awk '/Mem/{print \"ram GB: \" $2}'; echo \"session: $XDG_SESSION_TYPE $XDG_CURRENT_DESKTOP\""))
+    parts.append("## current traffic-director rules\n" + open(RULES).read())
+    top = sh(f"journalctl -t traffic-director --since -{hours}h --no-pager -o short-iso | grep 'top cpu'")
+    # aggregate: average % per app label over the 24 h of 5-minute reports
+    agg, n = {}, 0
+    for line in top.splitlines():
+        n += 1
+        for name, pct in re.findall(r"([^\s,:]+\[[^\]]+\]|[^\s,:]+) (\d+)%", line.split("top cpu", 1)[1]):
+            agg.setdefault(name, []).append(int(pct))
+    rows = sorted(((sum(v) / max(n, 1), max(v), len(v), k) for k, v in agg.items()), reverse=True)[:15]
+    parts.append(f"## CPU by app, last {hours} h ({n} five-minute reports; % of one core; app[systemd unit])\n"
+                 "avg_over_day  peak  reports_seen  app\n" +
+                 "\n".join(f"{a:6.1f}%  {p:4d}%  {c:4d}  {k}" for a, p, c, k in rows))
+    parts.append("## last 12 raw reports\n" + "\n".join(top.splitlines()[-12:]))
+    th = sh(f"""awk -F, -v s="{since}" 'NR>1 && $1>=s {{n++; ta+=$2; if($3>tm)tm=$3; cl+=$4; if($4>0)cm++; ma+=$5}}
+              END{{if(n) printf "minutes=%d avg_temp=%.0fC max_temp=%dC clamped_minutes=%d clamp_total=%ds avg_max_core_mhz=%.0f\\n", n, ta/n, tm, cm, cl, ma/n; else print "no data"}}' {THERMAL}""")
+    parts.append(f"## heat, last {hours} h (clamp = all cores forced to <=500 MHz)\n" + th)
+    parts.append("## pressure now\n" + sh("head -1 /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io"))
+    parts.append("## memory\n" + sh("free -h"))
+    parts.append("## memory by systemd unit now (GB)\n" + sh(
+        "for f in $(find /sys/fs/cgroup/user.slice -name memory.current); do "
+        "echo \"$(( $(cat $f) / 1048576 )) $(basename $(dirname $f))\"; done | sort -rn | head -10"))
+    parts.append("## uptime\n" + sh("uptime; for b in brave chrome chromium firefox vivaldi; do a=$(ps -o etime= -C $b 2>/dev/null | sort | tail -1); [ -n \"$a\" ] && echo \"$b running for: $a\"; done"))
+    parts.append("## your previous runs\n" + sh(f"tail -5 {LOG}"))
+    return "\n\n".join(parts)
+
+
+PROMPT = """You are the supervisor of a rules-based CPU "traffic director" on a Linux desktop or laptop
+used interactively by its owner (browsing, email, video calls, coding). The snapshot describes
+the machine.
+The director gives background apps a lower systemd CPUWeight (default 100) so the apps the owner
+is actively using win when the CPU is contended. Rules are "<name substring> <weight>", matched
+case-insensitively against program path, program name and systemd unit.
+
+The snapshot says why you were called and what time window it covers (2 h for live checks,
+24 h for the daily review).
+Act on what is happening now, but do not churn: leave rules alone that you or earlier runs set
+recently unless the data clearly says they are wrong.
+
+From the snapshot, decide:
+1. rule_changes: at most 3. Lower the weight (10-100) of a background program that used
+   noticeable CPU while not being something the owner interacts with (chat apps, sync clients,
+   updaters, indexers, helper daemons). Remove (weight 100) rules whose program never shows up
+   or that seem to make an app the owner uses feel slow. Prefer no changes over speculative ones.
+   Never give rules to the browser, terminal, desktop shell, display server, editors, Claude, or
+   video-call apps; those are refused anyway.
+2. advice: up to 3 short, specific actions for the owner (e.g. restart the browser after N days,
+   a runaway process, heat/clamping trend). Plain language, no jargon, each under 25 words.
+   Empty if nothing worth saying.
+3. summary: one sentence on how the day went.
+
+Reply with ONLY a JSON object, no code fence:
+{"summary": "...", "rule_changes": [{"name": "...", "weight": 30, "reason": "..."}], "advice": ["..."]}"""
+
+
+def ask_claude(snap):
+    m = MODEL
+    r = subprocess.run([CLAUDE, "-p", "--model", m, "--tools", "", "--strict-mcp-config",
+                        "--no-session-persistence", "--system-prompt", PROMPT],
+                       input=snap, capture_output=True, text=True, timeout=240)
+    out = r.stdout
+    if re.search(r"hit your .* limit", out, re.I):
+        return m, "LIMIT", out
+    mt = re.search(r"\{.*\}", out, re.S)
+    if mt:
+        try:
+            return m, json.loads(mt.group(0)), out
+        except json.JSONDecodeError:
+            pass
+    return m, None, out + "\n--- stderr ---\n" + r.stderr
+
+
+def read_float(path, default=0.0):
+    try:
+        return float(open(path).read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def trigger_reason():
+    """Cheap local check (no AI). Returns why the AI should look now, or None."""
+    now = time.time()
+    if now < read_float(SKIP_FILE):
+        return None
+    since_last = now - read_float(LAST_RUN)
+    if since_last < MIN_GAP:
+        return None
+    reasons = []
+    try:
+        avg300 = float(re.search(r"avg300=([\d.]+)", open("/proc/pressure/cpu").readline()).group(1))
+        if avg300 >= TRIG_PRESSURE:
+            reasons.append(f"CPU waiting {avg300:.0f}% over 5 min")
+    except (OSError, AttributeError):
+        pass
+    try:
+        rows = open(THERMAL).read().splitlines()[-10:]
+        clamped = sum(int(r.split(",")[3]) for r in rows[1:] if r[:4].isdigit())
+        if clamped > 0:
+            reasons.append(f"CPU clamped to 400 MHz for {clamped}s in the last 10 min")
+    except (OSError, ValueError, IndexError):
+        pass
+    rules = [l.split("#")[0].split()[0].lower() for l in open(RULES) if l.split("#")[0].strip()]
+    top = sh(f"journalctl -t traffic-director --since -10min --no-pager -o cat | grep 'top cpu'")
+    hogs = {}
+    for name, pct in re.findall(r"([^\s,:]+)\[[^\]]+\] (\d+)%", top):
+        n = name.lower()
+        if not any(p in n for p in PROTECTED) and not any(r in n for r in rules):
+            hogs[n] = max(hogs.get(n, 0), int(pct))
+    big = [f"{n} {p}%" for n, p in hogs.items() if p >= TRIG_APP]
+    if big:
+        reasons.append("unruled background app busy: " + ", ".join(big))
+    if not reasons and since_last >= ROUTINE_GAP:
+        reasons.append("routine review")
+    return "; ".join(reasons) or None
+
+
+def apply(changes, dry):
+    lines = open(RULES).read().splitlines()
+    done, refused = [], []
+    for ch in (changes or [])[:3]:
+        name = str(ch.get("name", "")).strip().lower()
+        try:
+            w = int(ch.get("weight"))
+        except (TypeError, ValueError):
+            refused.append(f"{name}: bad weight"); continue
+        reason = re.sub(r"[\r\n#]", " ", str(ch.get("reason", "")))[:120]
+        if not NAME_RE.match(name):
+            refused.append(f"{name}: bad name"); continue
+        if any(p in name or name in p for p in PROTECTED):
+            refused.append(f"{name}: protected app"); continue
+        if not 10 <= w <= 100:
+            refused.append(f"{name}: weight {w} out of 10-100"); continue
+        # drop any existing rule for that name (and its ai comment), then add unless weight 100
+        new, skip_comment = [], False
+        for ln in lines:
+            body = ln.split("#", 1)[0].split()
+            if body and body[0].lower() == name:
+                if new and new[-1].startswith("# ai-supervisor"):
+                    new.pop()
+                continue
+            new.append(ln)
+        if w != 100:
+            new += [f"# ai-supervisor {datetime.date.today()}: {reason}", f"{name:<15} {w}"]
+            done.append(f"{name} -> {w} ({reason})")
+        else:
+            done.append(f"{name}: rule removed ({reason})")
+        lines = new
+    if done and not dry:
+        shutil.copy(RULES, RULES + ".bak")
+        open(RULES, "w").write("\n".join(lines) + "\n")
+    return done, refused
+
+
+def notify(title, body, urgent=False):
+    env = dict(os.environ, DISPLAY=os.environ.get("DISPLAY", ":0"))
+    subprocess.run(["notify-send", "-u", "normal", "-i", "utilities-system-monitor", title, body],
+                   env=env, capture_output=True)
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    if "--undo" in sys.argv:
+        shutil.copy(RULES + ".bak", RULES)
+        print("rules restored from rules.bak")
+        open(LOG, "a").write(f"{datetime.datetime.now():%F %T} UNDO: rules restored from backup\n")
+        return
+    dry = "--dry-run" in sys.argv
+    if not os.path.exists(RULES):
+        sys.exit(f"no rules file at {RULES}; run install.sh first")
+    global MODEL, SKIP_FILE
+    if "--daily" in sys.argv:
+        MODEL, SKIP_FILE = DAILY_MODEL, f"{STATE}/ai-supervisor.daily-skip-until"
+        if time.time() < read_float(SKIP_FILE):
+            return
+        why = "daily review of the whole day"
+        snap = f"## why you are being asked now\n{why}\n\n" + snapshot(hours=24)
+    elif "--check" in sys.argv:        # timer mode: only call the AI when something is happening
+        why = trigger_reason()
+        if not why:
+            return
+    else:
+        why = "run by hand"
+    if "--daily" not in sys.argv:
+        snap = f"## why you are being asked now\n{why}\n\n" + snapshot(hours=2) + \
+               "\n\n## for context, the whole last 24 h\n" + sh(
+               f"""awk -F, -v s="$(date -d '-24 hours' '+%F %T')" 'NR>1 && $1>=s {{n++; ta+=$2; cl+=$4; if($4>0)cm++}} END{{if(n) printf "heat 24h: avg_temp=%.0fC clamped_minutes=%d clamp_total=%ds\\n", ta/n, cm, cl}}' {THERMAL}""")
+    if "--daily" not in sys.argv and not dry:
+        open(LAST_RUN, "w").write(str(time.time()))
+    model, res, raw = ask_claude(snap)
+    stamp = f"{datetime.datetime.now():%F %T}"
+    if res == "LIMIT":
+        tomorrow = datetime.datetime.combine(datetime.date.today() + datetime.timedelta(days=1),
+                                             datetime.time(0, 5)).timestamp()
+        open(SKIP_FILE, "w").write(str(tomorrow))
+        open(LOG, "a").write(f"{stamp} SKIPPED: {model} is at its usage limit; pausing this mode until tomorrow\n")
+        print(f"{model} is at its usage limit; pausing until tomorrow")
+        return
+    open(LATEST, "w").write(f"=== {stamp} model={model} dry={dry}\n{raw}\n\n--- snapshot ---\n{snap}\n")
+    if not res:
+        open(LOG, "a").write(f"{stamp} FAILED (model={model}); see {LATEST}\n")
+        notify("Traffic supervisor could not run", f"No usable answer from Claude. Details: {LATEST}")
+        print("failed; see", LATEST); sys.exit(1)
+    done, refused = apply(res.get("rule_changes"), dry)
+    advice = [str(a) for a in (res.get("advice") or [])][:3]
+    summary = str(res.get("summary", ""))
+    entry = f"{stamp} [{model}{' / ' + why}{' DRY-RUN' if dry else ''}] {summary} | changes: {'; '.join(done) or 'none'}" \
+            f"{' | refused: ' + '; '.join(refused) if refused else ''} | advice: {' / '.join(advice) or 'none'}"
+    open(LOG, "a").write(entry + "\n")
+    body = summary
+    if done:
+        body += "\nRule changes" + (" (dry run, not applied)" if dry else "") + ":\n• " + "\n• ".join(done)
+        if not dry:
+            body += "\n(undo: ai-supervisor --undo)"
+    if advice:
+        body += "\nSuggestions:\n• " + "\n• ".join(advice)
+    print(body)
+    # advice is reworded every run, so show it at most every 6 h; rule changes always show
+    new_advice = time.time() - (os.path.getmtime(LAST_ADVICE) if os.path.exists(LAST_ADVICE) else 0) > 6 * 3600
+    if not dry and advice and new_advice:
+        open(LAST_ADVICE, "w").write("\n".join(advice))
+    if done or (advice and new_advice):
+        notify("Traffic supervisor", body)
+
+
+if __name__ == "__main__":
+    main()

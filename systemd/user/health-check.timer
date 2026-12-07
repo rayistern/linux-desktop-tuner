@@ -1,0 +1,9 @@
+[Unit]
+Description=desktop-tuner: daily health check at 10:00
+
+[Timer]
+OnCalendar=*-*-* 10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

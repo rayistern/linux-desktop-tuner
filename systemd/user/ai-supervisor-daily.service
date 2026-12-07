@@ -1,0 +1,8 @@
+[Unit]
+Description=desktop-tuner: AI supervisor daily review
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ai-supervisor --daily
+TimeoutStartSec=900
+CPUWeight=20

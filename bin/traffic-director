@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""traffic-director: deterministic CPU priority for desktop background apps (no AI in the loop).
+
+Every RESCAN seconds it gives every systemd *user* unit (app scope / service) that contains a
+program matching a rule the rule's CPUWeight (systemd default is 100). Lower weight = the app
+yields when the CPU is contended; it never stops an app running, and on an idle machine any app
+may still use the whole CPU. Units it changed get their default back when a rule goes away or
+the service stops.
+
+Every 5 min it logs the top CPU users of the last 5 min, labelled "program[unit]"
+(journalctl -t traffic-director); ai-supervisor reads that log to propose rule changes.
+
+Rules: ~/.config/desktop-tuner/traffic-director.rules
+       one per line: <substring of program path, program name or unit name> <weight>
+
+Design notes (learned the hard way):
+  * CPU weights only compete among siblings in the cgroup tree. The desktop shell and the X
+    server usually live outside the user manager (session scope / display-manager service), so
+    nothing here can starve them, and nothing here can boost an app above them either.
+  * A "boost the focused window" mode was tried and removed: the window's PID often belongs to a
+    helper (a terminal's server process, not the shell in it), and browsers started through the
+    desktop portal are split across several units.
+"""
+import os, re, signal, subprocess, sys, syslog, time
+from collections import Counter
+
+RULES = os.path.expanduser(os.environ.get("TRAFFIC_RULES", "~/.config/desktop-tuner/traffic-director.rules"))
+USER_CG = f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+DEFAULT_WEIGHT = 100
+RESCAN = 30           # newly started apps get their weight within 30 s
+REPORT_EVERY = 300
+# Never re-weight these (session plumbing and this project's own services).
+NEVER_TOUCH = ("dbus", "pipewire", "wireplumber", "xdg-desktop-portal-", "gnome-keyring",
+               "at-spi", "init.scope", "traffic-director", "thermal-log", "wifi-unstick",
+               "ai-supervisor", "health-check")
+
+syslog.openlog("traffic-director")
+log = lambda m: syslog.syslog(syslog.LOG_INFO, m)
+UNIT_PATH = {}
+
+
+def load_rules():
+    rules = []
+    try:
+        for line in open(RULES):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            try:
+                name, w = line.rsplit(None, 1)
+                rules.append((name.lower(), max(1, min(10000, int(w)))))
+            except ValueError:
+                log(f"bad rule line ignored: {line!r}")
+    except OSError:
+        pass
+    return rules
+
+
+def unit_of(pid):
+    """Leaf unit under the user manager holding pid, or None."""
+    try:
+        cg = open(f"/proc/{pid}/cgroup").read().strip().split("::", 1)[-1]
+    except OSError:
+        return None
+    if not cg.startswith(USER_CG.replace("/sys/fs/cgroup", "") + "/"):
+        return None
+    leaf = cg.rsplit("/", 1)[-1]
+    if not leaf.endswith((".scope", ".service")) or any(t in leaf for t in NEVER_TOUCH):
+        return None
+    return leaf
+
+
+def exe_of(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def comm_of(pid):
+    try:
+        return open(f"/proc/{pid}/comm").read().strip()
+    except OSError:
+        return ""
+
+
+# A unit that contains an interactive shell or Claude is a terminal session (apps started from
+# a terminal land in the terminal's unit). Never lower such a unit, whatever else it contains.
+INTERACTIVE = {"bash", "zsh", "fish", "sh", "dash", "tmux", "screen", "claude", "nvim", "vim"}
+
+
+def interactive_units():
+    units = set()
+    for d in os.listdir("/proc"):
+        if d.isdigit() and comm_of(d) in INTERACTIVE:
+            u = unit_of(d)
+            if u and not u.endswith(".service"):
+                units.add(u)
+    return units
+
+
+def desired_weights(rules):
+    want = {}
+    skip = interactive_units()
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        u = unit_of(d)
+        if not u or u in skip:
+            continue
+        exe = exe_of(d)
+        key = f"{os.path.basename(exe)} {exe} {comm_of(d)} {u}".lower()
+        for name, w in rules:
+            if name in key:
+                want.setdefault(u, w)
+                break
+    return want
+
+
+def set_weight(unit, w):
+    r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", unit, f"CPUWeight={w}"],
+                       capture_output=True, timeout=10)
+    return r.returncode == 0
+
+
+def label(unit):
+    c = Counter()
+    try:
+        for pid in open(os.path.join(UNIT_PATH.get(unit, ""), "cgroup.procs")).read().split():
+            c[comm_of(pid)] += 1
+    except OSError:
+        pass
+    short = unit.rsplit(".", 1)[0]
+    return f"{c.most_common(1)[0][0]}[{short}]" if c else short
+
+
+def cpu_usage():
+    out = {}
+    for root, dirs, files in os.walk(USER_CG):
+        if "cpu.stat" in files and not dirs:
+            try:
+                for line in open(os.path.join(root, "cpu.stat")):
+                    if line.startswith("usage_usec"):
+                        out[os.path.basename(root)] = int(line.split()[1])
+                        UNIT_PATH[os.path.basename(root)] = root
+                        break
+            except OSError:
+                pass
+    return out
+
+
+def main():
+    applied = {}   # unit -> weight we set
+
+    def cleanup(*_):
+        for u in applied:
+            set_weight(u, DEFAULT_WEIGHT)
+        log("stopped; weights restored to default")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, cleanup)
+    signal.signal(signal.SIGINT, cleanup)
+
+    usage0, t_report = cpu_usage(), time.time()
+    log("started")
+    while True:
+        want = desired_weights(load_rules())
+        for u in list(applied):
+            if u not in want:
+                set_weight(u, DEFAULT_WEIGHT)
+                del applied[u]
+        for u, w in want.items():
+            if applied.get(u) != w and set_weight(u, w):
+                applied[u] = w
+        if time.time() - t_report >= REPORT_EVERY - RESCAN:
+            usage1, now = cpu_usage(), time.time()
+            secs = now - t_report
+            top = sorted(((usage1[u] - usage0.get(u, 0)) / 1e4 / secs, u)
+                         for u in usage1 if usage1[u] >= usage0.get(u, 0))[::-1][:5]
+            log("top cpu last %dm: %s" % (secs // 60, ", ".join(
+                f"{label(u)} {pct:.0f}%" for pct, u in top if pct >= 5) or "nothing above 5%"))
+            usage0, t_report = usage1, now
+        time.sleep(RESCAN)
+
+
+if __name__ == "__main__":
+    main()

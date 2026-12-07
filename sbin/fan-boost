@@ -1,0 +1,27 @@
+#!/bin/bash
+# fan-boost (root): run a ThinkPad fan harder than the firmware's auto curve.
+#   CPU >= FAN_HI_C -> full speed ("disengaged"); back to firmware auto at <= FAN_LO_C.
+# Needs thinkpad_acpi loaded with fan_control=1 (see install.sh).
+# Safety: the firmware fan watchdog is set to 30 s and refreshed every 5 s, so if this script
+# dies or hangs the firmware takes the fan back to auto by itself.
+CONF=/etc/desktop-tuner/tuner.conf
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+HI=${FAN_HI_C:-60}; LO=${FAN_LO_C:-52}
+F=/proc/acpi/ibm/fan
+if ! grep -q 'level <level>' "$F" 2>/dev/null; then
+  logger -t fan-boost "no controllable ThinkPad fan ($F missing or fan_control=0); exiting"
+  exit 0
+fi
+PKG=$(grep -l -E '^(x86_pkg_temp|TCPU)$' /sys/class/thermal/thermal_zone*/type | head -1 | xargs dirname)
+mode=full
+trap 'echo "level auto" > $F; logger -t fan-boost "stopped; fan back to auto"; exit 0' TERM INT
+logger -t fan-boost "started (full at >=${HI}C, auto at <=${LO}C)"
+while true; do
+  t=$(( $(cat "$PKG/temp") / 1000 ))
+  if [ "$mode" = auto ] && [ "$t" -ge "$HI" ]; then mode=full; logger -t fan-boost "${t}C: full speed"
+  elif [ "$mode" = full ] && [ "$t" -le "$LO" ]; then mode=auto; logger -t fan-boost "${t}C: back to auto"; fi
+  echo "watchdog 30" > $F
+  if [ $mode = full ]; then echo "level disengaged" > $F; else echo "level auto" > $F; fi
+  sleep 5
+done
