@@ -31,7 +31,7 @@ for the two AI tools.
 ## Install
 
 ```bash
-git clone <this repo> && cd linux-desktop-tuner
+git clone https://github.com/rayistern/linux-desktop-tuner && cd linux-desktop-tuner
 ./install.sh --dry-run          # see what it would do
 ./install.sh                    # user tools and timers
 ./install.sh --system           # also the root tools this hardware supports (sudo)
