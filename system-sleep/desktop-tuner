@@ -1,5 +1,11 @@
 #!/bin/sh
 # Re-apply settings that some firmware forgets across suspend.
+if [ "$1" = pre ]; then
+  # fan-boost is frozen during sleep and the firmware keeps the last fan level, so a laptop
+  # that suspends while the fan is at full speed keeps spinning it all night on battery.
+  [ -w /proc/acpi/ibm/fan ] && echo "level auto" > /proc/acpi/ibm/fan 2>/dev/null
+  exit 0
+fi
 [ "$1" = post ] || exit 0
 # Record the resume time: the health check and AI supervisor wait for things to settle
 # (Wi-Fi, charger, power profile) instead of reporting the half-woken state.

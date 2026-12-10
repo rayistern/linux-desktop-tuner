@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""ai-supervisor: Claude reviews how the computer's CPU, heat and memory are being used and tunes
-traffic-director's rules (~/.config/desktop-tuner/traffic-director.rules).
+"""ai-supervisor: Claude reviews how the computer's CPU, heat and memory are being used and fixes
+what it can by itself: it tunes traffic-director's rules
+(~/.config/desktop-tuner/traffic-director.rules) and restarts bloated long-running apps (a
+browser open for weeks holding gigabytes) while the owner is away. It only tells the owner about
+things software cannot fix (cables, vents, hardware).
 
 Modes:
   ai-supervisor --check   timer mode (every 5 min): a cheap local check with no AI; LIVE_MODEL is
@@ -19,6 +22,10 @@ Guardrails (enforced here, never trusted to the model):
   * protected interactive apps (browsers, terminals, desktop, editors, video calls, Claude) are
     refused;
   * at most 3 changes per run; every change is commented, logged and announced;
+  * app restarts: only apps in RESTARTABLE_APPS, at most one per app per RESTART_MIN_HOURS, only
+    when the screen has been locked for ACT_WHEN_LOCKED_MIN or there was no keyboard/mouse input
+    for ACT_WHEN_IDLE_MIN; until then the restart waits in a queue (checked every 5 min, no AI).
+    Browsers are relaunched with their last session restored;
   * advice notifications at most every 6 h (the model rewords them each run).
 Needs the Claude Code CLI (`claude`), signed in.
 """
@@ -64,6 +71,15 @@ PROTECTED = ["brave", "firefox", "chrom", "vivaldi", "opera", "edge", "librewolf
              "pipewire", "wireplumber", "pulse", "dbus", "portal", "systemd",
              "zoom", "meet", "teams", "webex", "skype", "obs",
              "traffic-director", "thermal-log", "fan-boost", "wifi-unstick"]
+RESTARTABLE = (CONF.get("RESTARTABLE_APPS") or
+               "brave chrome chromium firefox vivaldi flatpak:com.rtosta.zapzap").split()
+IDLE_MIN = float(CONF.get("ACT_WHEN_IDLE_MIN") or 90)
+LOCKED_MIN = float(CONF.get("ACT_WHEN_LOCKED_MIN") or 5)
+RESTART_MIN_H = float(CONF.get("RESTART_MIN_HOURS") or 24)
+PENDING = f"{STATE}/ai-supervisor.pending.json"
+RESTARTED = f"{STATE}/ai-supervisor.restarted.json"
+LOCKED_SINCE = f"{STATE}/ai-supervisor.locked-since"
+CHROMIUM_LIKE = ("brave", "chrome", "chromium", "vivaldi", "opera", "edge")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{2,39}$")
 
 
@@ -101,6 +117,7 @@ def snapshot(hours=24):
         "for f in $(find /sys/fs/cgroup/user.slice -name memory.current); do "
         "echo \"$(( $(cat $f) / 1048576 )) $(basename $(dirname $f))\"; done | sort -rn | head -10"))
     parts.append("## uptime\n" + sh("uptime; [ -r /run/desktop-tuner-resumed ] && echo \"last resume from suspend: $(date -d @$(cat /run/desktop-tuner-resumed) '+%F %T') (no logs while it slept)\"; for b in brave chrome chromium firefox vivaldi; do a=$(ps -o etime= -C $b 2>/dev/null | sort | tail -1); [ -n \"$a\" ] && echo \"$b running for: $a\"; done"))
+    parts.append("## restartable apps: running time and memory\n" + app_report())
     parts.append("## your previous runs\n" + sh(f"tail -5 {LOG}"))
     return "\n\n".join(parts)
 
@@ -124,19 +141,28 @@ From the snapshot, decide:
    or that seem to make an app the owner uses feel slow. Prefer no changes over speculative ones.
    Never give rules to the browser, terminal, desktop shell, display server, editors, Claude, or
    video-call apps; those are refused anyway.
-2. advice: up to 3 short, specific actions for the owner (e.g. restart the browser after N days,
-   a runaway process, heat/clamping trend). Plain language, no jargon, each under 25 words.
-   Empty if nothing worth saying.
-3. summary: one sentence on how the day went.
+2. restart: you are the supervisor, so fix things yourself instead of asking the owner. If an
+   app has been running for days and holds many GB of memory, is pushing the machine into swap,
+   or has been burning CPU for a long time, restart it. Allowed apps: {restartable}. The code
+   waits until the owner is away (screen locked or idle) and browsers come back with their tabs,
+   so do not hold back for fear of interrupting them. At most one app per run; null if none.
+   Use the app name exactly as listed.
+3. needs_you: only problems that software on this machine cannot fix (a loose cable or dock, a
+   blocked vent, a failing battery or disk, a hardware fault). Never tell the owner to do
+   something you can do with rule changes or a restart. Up to 2, plain language, under 25 words
+   each. Usually empty.
+4. summary: one sentence on how things went and what you did.
 
 Reply with ONLY a JSON object, no code fence:
-{"summary": "...", "rule_changes": [{"name": "...", "weight": 30, "reason": "..."}], "advice": ["..."]}"""
+{{"summary": "...", "rule_changes": [{{"name": "...", "weight": 30, "reason": "..."}}],
+ "restart": {{"app": "...", "reason": "..."}}, "needs_you": ["..."]}}"""
 
 
 def ask_claude(snap):
     m = MODEL
     r = subprocess.run([CLAUDE, "-p", "--model", m, "--tools", "", "--strict-mcp-config",
-                        "--no-session-persistence", "--system-prompt", PROMPT],
+                        "--no-session-persistence", "--system-prompt",
+                        PROMPT.format(restartable=", ".join(RESTARTABLE))],
                        input=snap, capture_output=True, text=True, timeout=240)
     out = r.stdout
     if re.search(r"hit your .* limit", out, re.I):
@@ -178,6 +204,13 @@ def trigger_reason():
         if clamped > 0:
             reasons.append(f"CPU clamped to 400 MHz for {clamped}s in the last 10 min")
     except (OSError, ValueError, IndexError):
+        pass
+    try:
+        mi = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+        tot, free = int(mi["SwapTotal"].split()[0]), int(mi["SwapFree"].split()[0])
+        if tot and (tot - free) / tot >= 0.75 and not os.path.exists(PENDING):
+            reasons.append(f"swap {100 * (tot - free) // tot}% full")
+    except (OSError, KeyError, ValueError):
         pass
     rules = [l.split("#")[0].split()[0].lower() for l in open(RULES) if l.split("#")[0].strip()]
     top = sh(f"journalctl -t traffic-director --since -10min --no-pager -o cat | grep 'top cpu'")
@@ -237,6 +270,204 @@ def notify(title, body, urgent=False):
                    env=env, capture_output=True)
 
 
+# ---------- acting on the machine: restarting bloated apps while the owner is away ----------
+
+def load_json(path, default):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return default
+
+
+def main_procs(app):
+    """[(pid, argv, seconds_running)] of an app's top-level processes."""
+    out = []
+    if app.startswith("flatpak:"):
+        app_id = app.split(":", 1)[1]
+        for line in sh("flatpak ps --columns=pid,application 2>/dev/null").splitlines():
+            f = line.split()
+            if len(f) == 2 and f[1] == app_id:
+                out.append((int(f[0]), ["flatpak", "run", app_id], proc_age(int(f[0]))))
+        return out[:1]
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")[:-1]
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+        except OSError:
+            continue
+        if len(argv) == 1 and " " in argv[0]:      # Chromium rewrites its argv into one string
+            argv = argv[0].split(" ")
+        if not argv or os.path.basename(argv[0]) != app or any(a.startswith("--type=") for a in argv):
+            continue
+        if app in ("firefox",) and "-contentproc" in argv:
+            continue
+        out.append((int(pid), argv, proc_age(int(pid))))
+    return out
+
+
+def proc_age(pid):
+    try:
+        start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        return float(open("/proc/uptime").read().split()[0]) - start
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def app_mem_gb(app):
+    name = app.split(":", 1)[-1].split(".")[-1]
+    kb = sh(f"ps -u {os.getuid()} -o rss=,args= | grep -i -- '{name}' | grep -v grep | awk '{{s+=$1}}END{{print s+0}}'")
+    return int(kb.strip() or 0) / 1048576
+
+
+def app_report():
+    rows = []
+    restarted = load_json(RESTARTED, {})
+    for app in RESTARTABLE:
+        procs = main_procs(app)
+        if procs:
+            age = max(p[2] for p in procs) / 86400
+            last = restarted.get(app)
+            rows.append(f"{app}: running {age:.1f} days, about {app_mem_gb(app):.1f} GB (summed RSS, overstates)"
+                        + (f", you last restarted it {datetime.datetime.fromtimestamp(last):%F %H:%M}" if last else ""))
+    pend = load_json(PENDING, None)
+    if pend:
+        rows.append(f"already queued, waiting for the owner to step away: restart {pend['app']} ({pend['reason']})")
+    return "\n".join(rows) or "none running"
+
+
+def idle_minutes():
+    """Minutes since the last keyboard/mouse input (X11), or None if unknown."""
+    try:
+        import ctypes, ctypes.util
+        x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+        xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss"))
+
+        class Info(ctypes.Structure):
+            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                        ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
+        d = x11.XOpenDisplay(os.environ.get("DISPLAY", ":0").encode())
+        if not d:
+            return None
+        info = xss.XScreenSaverAllocInfo()
+        xss.XScreenSaverQueryInfo(ctypes.c_void_p(d), ctypes.c_ulong(x11.XDefaultRootWindow(ctypes.c_void_p(d))), info)
+        idle = info.contents.idle / 60000
+        x11.XFree(info); x11.XCloseDisplay(ctypes.c_void_p(d))
+        return idle
+    except Exception:
+        return None
+
+
+def screen_locked():
+    for dest, path in (("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+                       ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+                       ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+                       ("org.mate.ScreenSaver", "/org/mate/ScreenSaver")):
+        out = sh(f"gdbus call --session --dest {dest} --object-path {path} --method {dest}.GetActive 2>/dev/null", 10)
+        if "true" in out:
+            return True
+        if "false" in out:
+            return False
+    return False
+
+
+def owner_away():
+    """(away?, why). Locked long enough, or no input for long enough. Unknown counts as present."""
+    now = time.time()
+    if screen_locked():
+        since = read_float(LOCKED_SINCE) or now
+        if not os.path.exists(LOCKED_SINCE):
+            open(LOCKED_SINCE, "w").write(str(now))
+        if now - since >= LOCKED_MIN * 60:
+            return True, f"screen locked {int((now - since) / 60)} min"
+    elif os.path.exists(LOCKED_SINCE):
+        os.remove(LOCKED_SINCE)
+    idle = idle_minutes()
+    if idle is not None and idle >= IDLE_MIN:
+        return True, f"no keyboard or mouse input for {int(idle)} min"
+    return False, ""
+
+
+def queue_restart(req):
+    """Validate the model's restart request and queue it. Returns a log string or None."""
+    if not isinstance(req, dict) or not req.get("app"):
+        return None, None
+    app = str(req["app"]).strip()
+    reason = re.sub(r"[\r\n]", " ", str(req.get("reason", "")))[:160]
+    if app not in RESTARTABLE:
+        return None, f"restart {app}: not in RESTARTABLE_APPS"
+    last = load_json(RESTARTED, {}).get(app, 0)
+    if time.time() - last < RESTART_MIN_H * 3600:
+        return None, f"restart {app}: already restarted within {RESTART_MIN_H:.0f} h"
+    procs = main_procs(app)
+    if not procs:
+        return None, f"restart {app}: not running"
+    if max(p[2] for p in procs) < 6 * 3600:
+        return None, f"restart {app}: running under 6 h"
+    json.dump({"app": app, "reason": reason, "queued": time.time()}, open(PENDING, "w"))
+    return f"restart {app} queued for when you step away ({reason})", None
+
+
+def do_restart(app):
+    procs = main_procs(app)
+    if not procs:
+        return f"{app} was no longer running"
+    argv = procs[0][1]
+    if app.startswith("flatpak:"):
+        app_id = app.split(":", 1)[1]
+        sh(f"flatpak kill {app_id}")
+        time.sleep(5)
+        cmd = ["flatpak", "run", app_id]
+    else:
+        for pid, _, _ in procs:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+        for _ in range(60):          # give it up to 30 s to save its session and exit
+            if not main_procs(app):
+                break
+            time.sleep(0.5)
+        else:
+            return f"{app} did not exit within 30 s; left it running"
+        time.sleep(2)
+        flags = [a for a in argv[1:] if a.startswith("-") and not a.startswith("--restore")]
+        cmd = [argv[0]] + flags + (["--restore-last-session"] if app in CHROMIUM_LIKE else [])
+    unit = f"app-desktop-tuner-{re.sub(r'[^a-zA-Z0-9]', '-', app)}-{int(time.time())}"
+    subprocess.Popen(["systemd-run", "--user", "--scope", "--collect", f"--unit={unit}", "--"] + cmd,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return None
+
+
+def run_pending(dry=False):
+    """Carry out a queued restart once the owner is away. No AI involved."""
+    pend = load_json(PENDING, None)
+    if not pend:
+        return
+    stamp = f"{datetime.datetime.now():%F %T}"
+    if time.time() - pend.get("queued", 0) > 3 * 86400:
+        os.remove(PENDING)
+        open(LOG, "a").write(f"{stamp} ACTION dropped: restart {pend['app']} waited 3 days for you to be away\n")
+        return
+    away, why = owner_away()
+    if not away or dry:
+        return
+    before = app_mem_gb(pend["app"])
+    err = do_restart(pend["app"])
+    os.remove(PENDING)
+    if err:
+        open(LOG, "a").write(f"{stamp} ACTION failed: restart {pend['app']}: {err}\n")
+        return
+    r = load_json(RESTARTED, {}); r[pend["app"]] = time.time(); json.dump(r, open(RESTARTED, "w"))
+    msg = f"Restarted {pend['app'].split(':')[-1]} while you were away ({why}); it held about {before:.1f} GB. {pend['reason']}"
+    open(LOG, "a").write(f"{stamp} ACTION done: {msg}\n")
+    notify("Traffic supervisor fixed something", msg + ("\nYour tabs were restored." if pend["app"] in CHROMIUM_LIKE else ""))
+
+
 RESUME_MARK = "/run/desktop-tuner-resumed"
 
 
@@ -269,6 +500,7 @@ def main():
         why = "daily review of the whole day"
         snap = f"## why you are being asked now\n{why}\n\n" + snapshot(hours=24)
     elif "--check" in sys.argv:        # timer mode: only call the AI when something is happening
+        run_pending()
         why = trigger_reason()
         if not why:
             return
@@ -295,18 +527,26 @@ def main():
         notify("Traffic supervisor could not run", f"No usable answer from Claude. Details: {LATEST}")
         print("failed; see", LATEST); sys.exit(1)
     done, refused = apply(res.get("rule_changes"), dry)
-    advice = [str(a) for a in (res.get("advice") or [])][:3]
+    if dry:
+        queued, why_not = (f"would queue: restart {res['restart'].get('app')}" if isinstance(res.get("restart"), dict) and res["restart"].get("app") else None), None
+    else:
+        queued, why_not = queue_restart(res.get("restart"))
+    if queued:
+        done.append(queued)
+    if why_not:
+        refused.append(why_not)
+    advice = [str(a) for a in (res.get("needs_you") or res.get("advice") or [])][:2]
     summary = str(res.get("summary", ""))
     entry = f"{stamp} [{model}{' / ' + why}{' DRY-RUN' if dry else ''}] {summary} | changes: {'; '.join(done) or 'none'}" \
-            f"{' | refused: ' + '; '.join(refused) if refused else ''} | advice: {' / '.join(advice) or 'none'}"
+            f"{' | refused: ' + '; '.join(refused) if refused else ''} | needs you: {' / '.join(advice) or 'none'}"
     open(LOG, "a").write(entry + "\n")
     body = summary
     if done:
-        body += "\nRule changes" + (" (dry run, not applied)" if dry else "") + ":\n• " + "\n• ".join(done)
+        body += "\nWhat I did" + (" (dry run, not applied)" if dry else "") + ":\n• " + "\n• ".join(done)
         if not dry:
             body += "\n(undo: ai-supervisor --undo)"
     if advice:
-        body += "\nSuggestions:\n• " + "\n• ".join(advice)
+        body += "\nNeeds you (I can't fix this from software):\n• " + "\n• ".join(advice)
     print(body)
     # advice is reworded every run, so show it at most every 6 h; rule changes always show
     new_advice = time.time() - (os.path.getmtime(LAST_ADVICE) if os.path.exists(LAST_ADVICE) else 0) > 6 * 3600
