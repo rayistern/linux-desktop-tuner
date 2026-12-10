@@ -100,7 +100,7 @@ def snapshot(hours=24):
     parts.append("## memory by systemd unit now (GB)\n" + sh(
         "for f in $(find /sys/fs/cgroup/user.slice -name memory.current); do "
         "echo \"$(( $(cat $f) / 1048576 )) $(basename $(dirname $f))\"; done | sort -rn | head -10"))
-    parts.append("## uptime\n" + sh("uptime; for b in brave chrome chromium firefox vivaldi; do a=$(ps -o etime= -C $b 2>/dev/null | sort | tail -1); [ -n \"$a\" ] && echo \"$b running for: $a\"; done"))
+    parts.append("## uptime\n" + sh("uptime; [ -r /run/desktop-tuner-resumed ] && echo \"last resume from suspend: $(date -d @$(cat /run/desktop-tuner-resumed) '+%F %T') (no logs while it slept)\"; for b in brave chrome chromium firefox vivaldi; do a=$(ps -o etime= -C $b 2>/dev/null | sort | tail -1); [ -n \"$a\" ] && echo \"$b running for: $a\"; done"))
     parts.append("## your previous runs\n" + sh(f"tail -5 {LOG}"))
     return "\n\n".join(parts)
 
@@ -237,6 +237,19 @@ def notify(title, body, urgent=False):
                    env=env, capture_output=True)
 
 
+RESUME_MARK = "/run/desktop-tuner-resumed"
+
+
+def settle_after_resume():
+    """Right after a resume, Wi-Fi, the charger and the power profile are still settling."""
+    try:
+        wait = float(open(RESUME_MARK).read()) + int(CONF.get("RESUME_SETTLE_SECS", 120)) - time.time()
+    except (OSError, ValueError):
+        return
+    if wait > 0:
+        time.sleep(wait)
+
+
 def main():
     os.makedirs(STATE, exist_ok=True)
     if "--undo" in sys.argv:
@@ -245,6 +258,7 @@ def main():
         open(LOG, "a").write(f"{datetime.datetime.now():%F %T} UNDO: rules restored from backup\n")
         return
     dry = "--dry-run" in sys.argv
+    settle_after_resume()
     if not os.path.exists(RULES):
         sys.exit(f"no rules file at {RULES}; run install.sh first")
     global MODEL, SKIP_FILE

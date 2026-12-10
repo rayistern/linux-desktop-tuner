@@ -40,3 +40,6 @@ PROFILE_ON_BATTERY=balanced
 WIFI_IF=
 # Seconds associated-without-an-address before switching access point.
 WIFI_STUCK_SECS=20
+
+# Seconds to wait after resume from suspend before the health check / supervisor judge the machine
+#RESUME_SETTLE_SECS=120

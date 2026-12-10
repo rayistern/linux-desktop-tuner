@@ -1,6 +1,9 @@
 #!/bin/sh
 # Re-apply settings that some firmware forgets across suspend.
 [ "$1" = post ] || exit 0
+# Record the resume time: the health check and AI supervisor wait for things to settle
+# (Wi-Fi, charger, power profile) instead of reporting the half-woken state.
+date +%s > /run/desktop-tuner-resumed 2>/dev/null
 systemctl restart --no-block battery-charge-limit.service 2>/dev/null
 systemctl restart --no-block power-profile-on-ac.service 2>/dev/null
 exit 0

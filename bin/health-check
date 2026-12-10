@@ -12,9 +12,10 @@ REPORT="$TUNER_STATE/health-check-latest.txt"
 CLAUDE=$(claude_bin)
 CTX="$HOME/.config/desktop-tuner/health-context.txt"
 BAT=$(battery_dir)
+settle_after_resume
 
 snapshot() {
-  echo "## date"; date; echo "uptime: $(uptime)"
+  echo "## date"; date; echo "uptime: $(uptime)"; r=$(last_resume) && echo "last resume from suspend: $r (logs have a gap while it slept)"
   echo "## machine"; grep -m1 'model name' /proc/cpuinfo; echo "threads=$(nproc)"; cat /sys/class/dmi/id/product_version 2>/dev/null; . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"; echo "session=$XDG_SESSION_TYPE"
   echo "## power"; echo "profile=$(powerprofilesctl get 2>/dev/null) platform=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null) ac_online=$(ac_online)"
   [ -n "$BAT" ] && grep . "$BAT"/{status,capacity,power_now,energy_full,energy_full_design,cycle_count,charge_control_end_threshold} 2>/dev/null

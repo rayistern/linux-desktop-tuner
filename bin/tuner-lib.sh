@@ -18,3 +18,14 @@ ac_online() {
   done
   echo 1   # desktops: no adapter entry means always on mains
 }
+
+# After a resume, Wi-Fi, the charger and the power profile take a minute to settle. Tools that
+# judge the machine's state call this first so they don't report the half-woken state.
+RESUME_MARK=/run/desktop-tuner-resumed
+settle_after_resume() {
+  [ -r "$RESUME_MARK" ] || return 0
+  local wait=$(( $(cat "$RESUME_MARK") + ${RESUME_SETTLE_SECS:-120} - $(date +%s) ))
+  [ "$wait" -gt 0 ] && sleep "$wait"
+  return 0
+}
+last_resume() { [ -r "$RESUME_MARK" ] && date -d "@$(cat "$RESUME_MARK")" '+%F %T'; }
