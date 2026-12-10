@@ -44,9 +44,9 @@ WIFI_STUCK_SECS=20
 # Seconds to wait after resume from suspend before the health check / supervisor judge the machine
 #RESUME_SETTLE_SECS=120
 
-# ai-supervisor acts by itself. Apps it may restart when they bloat (browsers come back with their
-# tabs); "flatpak:<app id>" for Flatpak apps. It restarts only while you are away:
-RESTARTABLE_APPS="brave chrome chromium firefox vivaldi flatpak:com.rtosta.zapzap"
+# ai-supervisor acts by itself. Apps it may restart when they bloat (opt-in; think twice before
+# listing a browser). "flatpak:<app id>" for Flatpak apps. It restarts only while you are away:
+RESTARTABLE_APPS=""        # empty = never restart anything. Example: "flatpak:com.rtosta.zapzap slack"
 ACT_WHEN_LOCKED_MIN=5     # screen locked this long, or
 ACT_WHEN_IDLE_MIN=90      # no keyboard/mouse input this long
 RESTART_MIN_HOURS=24      # at most one restart per app per this many hours

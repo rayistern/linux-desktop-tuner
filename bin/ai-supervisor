@@ -25,7 +25,7 @@ Guardrails (enforced here, never trusted to the model):
   * app restarts: only apps in RESTARTABLE_APPS, at most one per app per RESTART_MIN_HOURS, only
     when the screen has been locked for ACT_WHEN_LOCKED_MIN or there was no keyboard/mouse input
     for ACT_WHEN_IDLE_MIN; until then the restart waits in a queue (checked every 5 min, no AI).
-    Browsers are relaunched with their last session restored;
+    Opt-in: the list is empty by default. Browsers listed there relaunch with their session;
   * advice notifications at most every 6 h (the model rewords them each run).
 Needs the Claude Code CLI (`claude`), signed in.
 """
@@ -71,8 +71,7 @@ PROTECTED = ["brave", "firefox", "chrom", "vivaldi", "opera", "edge", "librewolf
              "pipewire", "wireplumber", "pulse", "dbus", "portal", "systemd",
              "zoom", "meet", "teams", "webex", "skype", "obs",
              "traffic-director", "thermal-log", "fan-boost", "wifi-unstick"]
-RESTARTABLE = (CONF.get("RESTARTABLE_APPS") or
-               "brave chrome chromium firefox vivaldi flatpak:com.rtosta.zapzap").split()
+RESTARTABLE = (CONF.get("RESTARTABLE_APPS") or "").split()   # opt-in; empty = never restart
 IDLE_MIN = float(CONF.get("ACT_WHEN_IDLE_MIN") or 90)
 LOCKED_MIN = float(CONF.get("ACT_WHEN_LOCKED_MIN") or 5)
 RESTART_MIN_H = float(CONF.get("RESTART_MIN_HOURS") or 24)
@@ -146,7 +145,7 @@ From the snapshot, decide:
    or has been burning CPU for a long time, restart it. Allowed apps: {restartable}. The code
    waits until the owner is away (screen locked or idle) and browsers come back with their tabs,
    so do not hold back for fear of interrupting them. At most one app per run; null if none.
-   Use the app name exactly as listed.
+   Use the app name exactly as listed. If the list is empty, restart is always null.
 3. needs_you: only problems that software on this machine cannot fix (a loose cable or dock, a
    blocked vent, a failing battery or disk, a hardware fault). Never tell the owner to do
    something you can do with rule changes or a restart. Up to 2, plain language, under 25 words
@@ -162,7 +161,7 @@ def ask_claude(snap):
     m = MODEL
     r = subprocess.run([CLAUDE, "-p", "--model", m, "--tools", "", "--strict-mcp-config",
                         "--no-session-persistence", "--system-prompt",
-                        PROMPT.format(restartable=", ".join(RESTARTABLE))],
+                        PROMPT.format(restartable=", ".join(RESTARTABLE) or "none")],
                        input=snap, capture_output=True, text=True, timeout=240)
     out = r.stdout
     if re.search(r"hit your .* limit", out, re.I):
